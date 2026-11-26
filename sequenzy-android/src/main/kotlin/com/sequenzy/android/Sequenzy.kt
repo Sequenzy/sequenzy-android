@@ -29,6 +29,7 @@ import com.sequenzy.core.ProfileUpdate
 import com.sequenzy.core.PushEventType
 import com.sequenzy.core.PushPayload
 import com.sequenzy.core.PushPermissionStatus
+import com.sequenzy.core.SequenzyCommandQueue
 import com.sequenzy.core.SequenzyConfiguration
 import com.sequenzy.core.SequenzyCore
 import com.sequenzy.core.SequenzyException
@@ -39,9 +40,7 @@ import com.sequenzy.core.UserIdentityTokenProvider
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.lang.ref.WeakReference
@@ -70,29 +69,21 @@ object Sequenzy {
     private val mainHandler = Handler(Looper.getMainLooper())
 
     /**
-     * identify, reset, track and push registration run one at a time in call
-     * order: `track(x); reset()` must record x for the user who was signed
-     * in, and `reset(); identify(b)` must leave b signed in.
+     * identify, reset, track, push registration, reports and feed fetches run
+     * one at a time in call order: `track(x); reset()` must record x for the
+     * user who was signed in, `identify(a); fetchCards()` fetches a's cards,
+     * and `reset(); identify(b)` must leave b signed in.
      */
-    private val commands = Channel<suspend () -> Unit>(Channel.UNLIMITED).also { channel ->
-        scope.launch {
-            for (command in channel) {
-                try {
-                    command()
-                } catch (error: Exception) {
-                    // Only the SDK's own shutdown ends the loop; a cancellation
-                    // thrown by app code (e.g. the token provider) must not
-                    // stop every later command.
-                    if (error is kotlinx.coroutines.CancellationException && !isActive) throw error
-                    Log.e(TAG, "Sequenzy command failed: ${error.message}")
-                }
-            }
-        }
+    private val commandQueue = SequenzyCommandQueue(scope) { error ->
+        Log.e(TAG, "Sequenzy command failed: ${error.message}")
     }
 
     private fun enqueue(command: suspend () -> Unit) {
-        commands.trySend(command)
+        commandQueue.enqueue(command)
     }
+
+    private suspend fun <T> enqueueAndAwait(operation: suspend () -> T): T =
+        commandQueue.enqueueAndAwait(operation)
 
     @Volatile
     private var core: SequenzyCore? = null
@@ -102,6 +93,17 @@ object Sequenzy {
     private var lastFeedFetchAt = 0L
     private var showInAppMessages = true
     private var pollJob: kotlinx.coroutines.Job? = null
+    private val resetListeners = java.util.concurrent.CopyOnWriteArrayList<() -> Unit>()
+
+    /**
+     * Subscribes to `reset()` completions (used by companion modules such as
+     * `SequenzyGeofences` to remove monitored regions on sign-out).
+     */
+    @JvmStatic
+    fun addResetListener(listener: () -> Unit): () -> Unit {
+        resetListeners.add(listener)
+        return { resetListeners.remove(listener) }
+    }
 
     /** Notification small icon; defaults to the app icon. */
     @JvmStatic
@@ -221,6 +223,7 @@ object Sequenzy {
             // Views belong to the main thread, whichever thread called reset.
             mainHandler.post { presenter?.dismissAll() }
             SequenzyPlacements.identityChanged(null)
+            resetListeners.forEach { it() }
         }
     }
 
@@ -288,12 +291,20 @@ object Sequenzy {
 
     @JvmStatic
     fun setIdentityTokenProvider(provider: IdentityTokenProvider?) {
-        requireCore()?.identityTokenProvider = provider
+        val core = requireCore() ?: return
+        enqueue {
+            core.identityTokenProvider = provider
+            if (provider != null) core.resetIdentityProviderState()
+        }
     }
 
     @JvmStatic
     fun setUserIdentityTokenProvider(provider: UserIdentityTokenProvider?) {
-        requireCore()?.userIdentityTokenProvider = provider
+        val core = requireCore() ?: return
+        enqueue {
+            core.userIdentityTokenProvider = provider
+            if (provider != null) core.resetIdentityProviderState()
+        }
     }
 
     // endregion
@@ -318,7 +329,7 @@ object Sequenzy {
         val payload = intent.extras?.toPushPayload() ?: return false
         if (intent.getBooleanExtra(EXTRA_HANDLED, false)) return false
         intent.putExtra(EXTRA_HANDLED, true)
-        core?.let { core -> scope.launch { core.reportPush(PushEventType.CLICKED, payload) } }
+        core?.let { core -> enqueue { core.reportPush(PushEventType.CLICKED, payload) } }
         payload.url?.let { open(activity, Uri.parse(it), null) }
         return true
     }
@@ -359,31 +370,39 @@ object Sequenzy {
 
     /** Open in-app messages, for apps that present them themselves; custom HTML ones too with [includeHtml]. */
     @JvmStatic
-    suspend fun fetchMessages(includeHtml: Boolean): List<InAppMessage> =
-        (requireCore() ?: throw SequenzyException.NotIdentified()).fetchFeed(
-            InAppMessage.Kind.MESSAGE,
-            null,
-            if (includeHtml) InAppMessage.Format.entries.toList() else null,
-        )
+    suspend fun fetchMessages(includeHtml: Boolean): List<InAppMessage> {
+        val core = requireCore() ?: throw SequenzyException.NotIdentified()
+        return enqueueAndAwait {
+            core.fetchFeed(
+                InAppMessage.Kind.MESSAGE,
+                null,
+                if (includeHtml) InAppMessage.Format.entries.toList() else null,
+            )
+        }
+    }
 
     /**
      * What each placement shows the identified contact; keys missing from the result collapse. [SequenzyPlacementView]
      * calls this for you.
      */
     @JvmStatic
-    suspend fun fetchPlacements(placements: List<String>): Map<String, InAppMessage> =
-        (requireCore() ?: throw SequenzyException.NotIdentified()).fetchPlacements(placements)
+    suspend fun fetchPlacements(placements: List<String>): Map<String, InAppMessage> {
+        val core = requireCore() ?: throw SequenzyException.NotIdentified()
+        return enqueueAndAwait { core.fetchPlacements(placements) }
+    }
 
     /** Content cards for an inbox or feed screen, pinned cards first. */
     @JvmStatic
-    suspend fun fetchCards(limit: Int? = null): List<InAppMessage> =
-        (requireCore() ?: throw SequenzyException.NotIdentified()).fetchFeed(InAppMessage.Kind.CARD, limit)
+    suspend fun fetchCards(limit: Int? = null): List<InAppMessage> {
+        val core = requireCore() ?: throw SequenzyException.NotIdentified()
+        return enqueueAndAwait { core.fetchFeed(InAppMessage.Kind.CARD, limit) }
+    }
 
     /** Reports an event for a message or card you render yourself. */
     @JvmStatic
     fun report(type: InAppEventType, message: InAppMessage) {
         val core = requireCore() ?: return
-        scope.launch { core.report(type, message.id) }
+        enqueue { core.report(type, message.id) }
     }
 
     /**
@@ -404,7 +423,7 @@ object Sequenzy {
         val core = requireCore() ?: return
         scope.launch {
             val status = requestPushPermission()
-            core.report(InAppEventType.CLICKED, messageId, buttonId = null, pushPermission = status)
+            enqueue { core.report(InAppEventType.CLICKED, messageId, buttonId = null, pushPermission = status) }
         }
     }
 
@@ -425,8 +444,10 @@ object Sequenzy {
      * stack can too.
      */
     @JvmStatic
-    suspend fun fetchNearbyGeofences(latitude: Double, longitude: Double, limit: Int): NearbyGeofences =
-        (requireCore() ?: throw SequenzyException.NotIdentified()).fetchNearbyGeofences(latitude, longitude, limit)
+    suspend fun fetchNearbyGeofences(latitude: Double, longitude: Double, limit: Int): NearbyGeofences {
+        val core = requireCore() ?: throw SequenzyException.NotIdentified()
+        return enqueueAndAwait { core.fetchNearbyGeofences(latitude, longitude, limit) }
+    }
 
     /**
      * Reports a geofence enter or exit and returns once it is sent or queued,
@@ -437,7 +458,10 @@ object Sequenzy {
         geofenceId: String,
         transition: GeofenceTransition,
         atMillis: Long? = null,
-    ): Boolean = requireCore()?.trackGeofenceTransition(geofenceId, transition, atMillis) ?: false
+    ): Boolean {
+        val core = requireCore() ?: return false
+        return enqueueAndAwait { core.trackGeofenceTransition(geofenceId, transition, atMillis) }
+    }
 
     /**
      * [trackGeofenceTransition] for several geofences reported at once: all are
@@ -448,7 +472,10 @@ object Sequenzy {
         geofenceIds: List<String>,
         transition: GeofenceTransition,
         atMillis: Long? = null,
-    ): Int = requireCore()?.trackGeofenceTransitions(geofenceIds, transition, atMillis) ?: 0
+    ): Int {
+        val core = requireCore() ?: return 0
+        return enqueueAndAwait { core.trackGeofenceTransitions(geofenceIds, transition, atMillis) }
+    }
 
     internal suspend fun refreshMessages(force: Boolean = false) {
         val core = core ?: return
@@ -480,12 +507,12 @@ object Sequenzy {
 
     internal fun reportFromPresenter(type: InAppEventType, messageId: String, buttonId: String? = null) {
         val core = core ?: return
-        scope.launch { core.report(type, messageId, buttonId) }
+        enqueue { core.report(type, messageId, buttonId) }
     }
 
     internal fun reportPush(type: PushEventType, payload: PushPayload) {
         val core = core ?: return
-        scope.launch { core.reportPush(type, payload) }
+        enqueue { core.reportPush(type, payload) }
     }
 
     internal fun open(context: Context, url: Uri, message: InAppMessage?) {

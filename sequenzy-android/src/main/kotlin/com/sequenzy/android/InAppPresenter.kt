@@ -141,7 +141,9 @@ internal class InAppPresenter {
             // The click was reported with its button id when the document
             // asked to open the link.
             is InAppHtmlDialog.Outcome.Opened -> if (forOwner) Sequenzy.open(activity, outcome.url, message)
-            is InAppHtmlDialog.Outcome.Failed -> Unit
+            is InAppHtmlDialog.Outcome.Failed ->
+                // Keep failed loads eligible for the next feed refresh.
+                shownIds.remove(message.id)
         }
         hide()
         showNextIfIdle()

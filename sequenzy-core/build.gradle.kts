@@ -34,5 +34,7 @@ dependencies {
 
 tasks.test {
     useJUnitPlatform()
-    systemProperty("sequenzy.contract", rootProject.file("../contract/fixtures").absolutePath)
+    val fixtures = rootProject.file("../contract/fixtures").takeIf { it.exists() }
+        ?: rootProject.file("contract/fixtures")
+    systemProperty("sequenzy.contract", fixtures.absolutePath)
 }

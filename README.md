@@ -10,7 +10,7 @@ Full guide: [Mobile SDKs](https://docs.sequenzy.com/concepts/mobile-sdks).
 
 ```kotlin
 dependencies {
-    implementation("com.sequenzy:sequenzy-android:0.1.3")
+    implementation("com.sequenzy:sequenzy-android:0.1.4")
     implementation("com.google.firebase:firebase-messaging:24.1.0") // for push
 }
 ```

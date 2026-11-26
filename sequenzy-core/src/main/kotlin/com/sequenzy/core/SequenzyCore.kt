@@ -26,7 +26,7 @@ import java.util.Locale
 import java.util.TimeZone
 import java.util.UUID
 
-const val SEQUENZY_SDK_VERSION = "0.1.3"
+const val SEQUENZY_SDK_VERSION = "0.1.4"
 
 data class SequenzyConfiguration(
     /** Publishable key (`seq_pk_...`) restricted to this app's package name. */
@@ -157,6 +157,12 @@ class SequenzyCore(
         private const val KEY_PUSH_REGISTRATION = "pushRegistration"
         private const val KEY_PROFILE = "profile"
         private const val KEY_GEOFENCE_TRANSITIONS = "geofenceTransitions"
+
+        // Must match IN_APP_PLACEMENT_KEY_PATTERN on the API so one bad key never
+        // triggers a 400 that drops up to 9 valid sibling placements in the batch.
+        private val PLACEMENT_KEY_PATTERN = Regex("^[a-z0-9][a-z0-9_.-]{0,63}$")
+
+        fun isValidPlacementKey(key: String): Boolean = PLACEMENT_KEY_PATTERN.matches(key)
 
         fun isRetryable(status: Int) = status == 0 || status == 408 || status == 425 || status == 429 || status >= 500
     }
@@ -301,6 +307,13 @@ class SequenzyCore(
         backoffMs = 0
         nextAttemptAt = null
         identityBlocked = false
+        providerRetryAt = 0
+    }
+
+    /** Clears provider block/backoff after attaching a fresh token provider. */
+    suspend fun resetIdentityProviderState() = mutex.withLock {
+        identityBlocked = false
+        providerRetryAt = 0
     }
 
     // endregion
@@ -766,7 +779,21 @@ class SequenzyCore(
      * have nothing to show, so their slots collapse. Up to [MAX_PLACEMENTS_PER_REQUEST] keys.
      */
     suspend fun fetchPlacements(placements: List<String>): Map<String, InAppMessage> = mutex.withLock {
-        val keys = placements.map { it.trim() }.filter { it.isNotEmpty() }.distinct().take(MAX_PLACEMENTS_PER_REQUEST)
+        val keys = mutableListOf<String>()
+        val seen = HashSet<String>()
+        for (raw in placements) {
+            val key = raw.trim()
+            if (key.isEmpty() || !seen.add(key)) continue
+            if (!isValidPlacementKey(key)) {
+                log(
+                    LogLevel.ERROR,
+                    "Ignoring invalid placement key \"$key\": use 1-64 lowercase letters, numbers, dots, dashes or underscores",
+                )
+                continue
+            }
+            keys.add(key)
+            if (keys.size >= MAX_PLACEMENTS_PER_REQUEST) break
+        }
         if (keys.isEmpty()) return@withLock emptyMap()
         val result = withIdentity { identity, token ->
             post(
@@ -934,6 +961,13 @@ class SequenzyCore(
         data class Failed(val error: Throwable) : IdentifiedResult()
     }
 
+    private sealed class ProviderTokenResult {
+        data class Token(val token: String) : ProviderTokenResult()
+        data object RetryLater : ProviderTokenResult()
+        data object Unavailable : ProviderTokenResult()
+        data object UserChanged : ProviderTokenResult()
+    }
+
     /**
      * Runs [operation] with the stored identifiers and token, asking the
      * provider when none is stored, and once more when the server rejects it.
@@ -944,8 +978,12 @@ class SequenzyCore(
         var usedProvider = false
         var token = store.getString(KEY_IDENTITY_TOKEN)
         if (token == null) {
-            token = tokenFromProvider()
             usedProvider = true
+            when (val fetched = tokenFromProvider()) {
+                is ProviderTokenResult.Token -> token = fetched.token
+                is ProviderTokenResult.UserChanged -> return IdentifiedResult.NotIdentified
+                is ProviderTokenResult.RetryLater, is ProviderTokenResult.Unavailable -> token = null
+            }
         }
         var current = token ?: run {
             log(LogLevel.INFO, "No identity token yet; pass one to identify or identifyUser, or set an identity token provider")
@@ -962,10 +1000,14 @@ class SequenzyCore(
             store.putString(KEY_IDENTITY_TOKEN, null)
             if (!usedProvider) {
                 usedProvider = true
-                val fresh = tokenFromProvider()
-                if (fresh != null) {
-                    current = fresh
-                    continue
+                when (val fresh = tokenFromProvider()) {
+                    is ProviderTokenResult.Token -> {
+                        current = fresh.token
+                        continue
+                    }
+                    is ProviderTokenResult.RetryLater, is ProviderTokenResult.UserChanged ->
+                        return IdentifiedResult.NotIdentified
+                    is ProviderTokenResult.Unavailable -> Unit
                 }
             }
             identityBlocked = true
@@ -979,33 +1021,37 @@ class SequenzyCore(
      * for a user identified by external ID, otherwise from
      * [identityTokenProvider] with the email.
      */
-    private suspend fun tokenFromProvider(): String? {
+    private suspend fun tokenFromProvider(): ProviderTokenResult {
         val contact = contactKey
         val email = email
         val externalId = externalId
         val request: suspend () -> String = when {
             externalId != null -> {
-                val provider = userIdentityTokenProvider ?: return null
+                val provider = userIdentityTokenProvider ?: return ProviderTokenResult.Unavailable
                 suspend { provider.fetchIdentityToken(externalId, email) }
             }
             email != null -> {
-                val provider = identityTokenProvider ?: return null
+                val provider = identityTokenProvider ?: return ProviderTokenResult.Unavailable
                 suspend { provider.fetchIdentityToken(email) }
             }
-            else -> return null
+            else -> return ProviderTokenResult.Unavailable
         }
-        if (now() < providerRetryAt) return null
+        if (now() < providerRetryAt) return ProviderTokenResult.RetryLater
         return try {
             // Runs while the SDK's lock is held: a provider that never returns
             // (or calls back into the SDK) must not stall every later call.
             val token = kotlinx.coroutines.withTimeout(PROVIDER_TIMEOUT_MS) { request() }
-            token.takeIf { it.isNotEmpty() && contactKey == contact }
-                ?.also { store.putString(KEY_IDENTITY_TOKEN, it) }
+            if (contactKey != contact) return ProviderTokenResult.UserChanged
+            if (token.isEmpty()) return ProviderTokenResult.Unavailable
+            store.putString(KEY_IDENTITY_TOKEN, token)
+            identityBlocked = false
+            providerRetryAt = 0
+            ProviderTokenResult.Token(token)
         } catch (error: Exception) {
             if (error is kotlinx.coroutines.CancellationException && error !is kotlinx.coroutines.TimeoutCancellationException) throw error
             providerRetryAt = now() + PROVIDER_RETRY_MS
             log(LogLevel.ERROR, "The identity token provider failed: ${error.message}; retrying in a minute")
-            null
+            ProviderTokenResult.RetryLater
         }
     }
 

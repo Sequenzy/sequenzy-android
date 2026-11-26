@@ -207,6 +207,22 @@ class SequenzyCoreTest {
     }
 
     @Test
+    fun `drops invalid placement keys locally so one bad key does not poison the batch`() = runBlocking {
+        transport.respond("/api/v1/in-app/feed/placements", 200, Contract.text("placements-response.json"))
+        val client = client()
+        client.identify(email, identityToken)
+
+        val placements = client.fetchPlacements(listOf("HomeHero", "home_hero", "bad key!"))
+        assertEquals(
+            JsonArray(listOf(JsonPrimitive("home_hero"))),
+            transport.to("/api/v1/in-app/feed/placements").last().json()["placements"],
+        )
+        assertEquals("iam_placement", placements.getValue("home_hero").id)
+        assertTrue(client.fetchPlacements(listOf("HomeHero", "bad key!")).isEmpty())
+        assertEquals(1, transport.to("/api/v1/in-app/feed/placements").size)
+    }
+
+    @Test
     fun `placement layouts decode, and unknown ones read as card`() {
         val body = Contract.text("placements-response.json")
         for ((wire, expected) in listOf(
@@ -526,6 +542,54 @@ class SequenzyCoreTest {
     }
 
     @Test
+    fun `transient provider failure after a 403 rejection recovers after cooldown`() = runBlocking {
+        var calls = 0
+        transport.respond { request ->
+            if (!request.url.endsWith("/api/v1/app-events")) return@respond null
+            if (request.json()["identityToken"]?.jsonPrimitive?.content == "seq_wid_recovered") return@respond null
+            HttpResponse(403, """{"success":false,"code":"invalid_web_tracking_identity"}""")
+        }
+        val client = client {
+            calls += 1
+            if (calls == 1) throw IOException("backend down")
+            "seq_wid_recovered"
+        }
+        client.identify(email, "seq_wid_expired")
+        client.track("a")
+        assertEquals(1, calls)
+        assertEquals(1, client.queuedEventCount())
+
+        client.flush()
+        assertEquals(1, calls)
+
+        clock += SequenzyCore.PROVIDER_RETRY_MS + 1
+        client.flush()
+        assertEquals(2, calls)
+        assertEquals(0, client.queuedEventCount())
+        assertEquals(JsonPrimitive("seq_wid_recovered"), transport.to("/api/v1/app-events").last().json()["identityToken"])
+    }
+
+    @Test
+    fun `reset clears provider retry cooldown`() = runBlocking {
+        var calls = 0
+        val client = client {
+            calls += 1
+            if (calls == 1) throw IOException("backend down")
+            "seq_wid_after_reset"
+        }
+        client.identify(email)
+        client.track("a")
+        assertEquals(1, calls)
+
+        client.reset()
+        client.identify("bob@example.com")
+        client.track("b")
+        assertEquals(2, calls)
+        assertEquals(0, client.queuedEventCount())
+        assertEquals(JsonPrimitive("seq_wid_after_reset"), transport.to("/api/v1/app-events").last().json()["identityToken"])
+    }
+
+    @Test
     fun `properties convert to JSON`() {
         val element: JsonElement = toJsonElement(
             mapOf("s" to "x", "i" to 3, "d" to 1.5, "b" to true, "n" to null, "l" to listOf(1, "a"), "m" to mapOf("k" to 1L)),
@@ -813,5 +877,53 @@ class IdentifyUserTest {
         client.reset()
         assertNull(client.externalId)
         assertNull(client.contactKey)
+    }
+
+    @Test
+    fun `command queue orders awaited fetches behind fire-and-forget identify and reports before reset`() = runBlocking {
+        val client = client()
+        val queue = SequenzyCommandQueue(scope)
+        transport.respond("/api/v1/in-app/feed", 200, Contract.text("feed-response.json"))
+
+        queue.enqueue {
+            kotlinx.coroutines.delay(25)
+            client.identify("jane@example.com", identityToken)
+        }
+        val cards = queue.enqueueAndAwait { client.fetchFeed(InAppMessage.Kind.CARD) }
+        assertTrue(cards.isNotEmpty())
+        assertEquals("jane@example.com", client.email)
+
+        queue.enqueue { client.report(InAppEventType.CLICKED, "iam_card") }
+        queue.enqueue { client.reset() }
+        val afterReset = queue.enqueueAndAwait { client.contactKey }
+        assertNull(afterReset)
+        val reportBody = transport.to("/api/v1/in-app/feed/events").last().json()
+        assertEquals("jane@example.com", reportBody["email"]?.jsonPrimitive?.content)
+    }
+
+    @Test
+    fun `command queue propagates errors to caller without stalling later commands`() = runBlocking {
+        val client = client()
+        val queue = SequenzyCommandQueue(scope)
+        var errorHandlerCalls = 0
+        val checkedQueue = SequenzyCommandQueue(scope) { errorHandlerCalls++ }
+
+        var threwNotIdentified = false
+        try {
+            checkedQueue.enqueueAndAwait { client.fetchFeed(InAppMessage.Kind.CARD) }
+        } catch (_: SequenzyException.NotIdentified) {
+            threwNotIdentified = true
+        }
+        assertTrue(threwNotIdentified)
+        assertEquals(0, errorHandlerCalls)
+
+        checkedQueue.enqueue { client.identify("jane@example.com", identityToken) }
+        val email = checkedQueue.enqueueAndAwait { client.email }
+        assertEquals("jane@example.com", email)
+
+        // Fire-and-forget queue still reports unhandled errors to onError and keeps running.
+        queue.enqueue { throw IllegalStateException("boom") }
+        val alive = queue.enqueueAndAwait { "ok" }
+        assertEquals("ok", alive)
     }
 }

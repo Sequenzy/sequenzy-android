@@ -66,6 +66,7 @@ object SequenzyGeofences {
         if (started) return
         started = true
         val appContext = context.applicationContext
+        Sequenzy.addResetListener { disable(appContext) }
         scope.launch(Dispatchers.Main) {
             ProcessLifecycleOwner.get().lifecycle.addObserver(object : DefaultLifecycleObserver {
                 override fun onStart(owner: LifecycleOwner) {
@@ -81,6 +82,7 @@ object SequenzyGeofences {
     /** Turns geofencing on and fetches the nearest geofences. */
     @JvmStatic
     fun enable(context: Context) {
+        start(context)
         prefs(context).edit().putBoolean(KEY_ENABLED, true).apply()
         refresh(context, force = true)
     }
